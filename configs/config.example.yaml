@@ -1,0 +1,119 @@
+app:
+  name: hydra-scalp
+  env: dev
+
+runtime:
+  live_mode: false
+  mode: paper
+  event_loop: uvloop
+  margin_mode: isolated
+
+exchange:
+  venue: dydx
+  network: testnet
+  symbol: BTC-USD
+  symbols:
+    - BTC-USD
+  indexer_rest_url: ${HYDRA_DYDX_INDEXER_REST}
+  indexer_ws_url: ${HYDRA_DYDX_INDEXER_WS}
+  node_grpc_url: ${HYDRA_DYDX_NODE_GRPC}
+  use_testnet: true
+
+dydx_auth:
+  address: ${HYDRA_DYDX_ADDRESS}
+  subaccount_number: 0
+  mnemonic: ${HYDRA_DYDX_MNEMONIC}
+  private_key_hex: ${HYDRA_DYDX_PRIVATE_KEY}
+  order_mode: short_term
+  short_term_good_til_blocks: 10
+  stateful_good_til_seconds: 60
+
+risk:
+  starting_equity_usd: 100.0
+  starting_free_collateral_usd: 100.0
+  stop_loss_bps: 40.0
+  take_profit_bps: 80.0
+  max_entry_offset_bps: 25.0
+  max_leverage: 12.0
+  max_position_notional_usd: 2400.0
+  max_margin_per_trade_usd: 200.0
+  max_daily_loss_pct: 1.5
+  max_trade_risk_pct: 0.2
+  max_open_positions: 1
+  cooldown_seconds: 60
+  same_side_reentry_seconds: 15
+  max_spread_bps: 8.0
+  min_top_depth: 500.0
+  max_data_staleness_ms: 1500
+  max_order_failures: 2
+  max_consecutive_losses: 3
+  max_protection_failures: 2
+  max_disconnects_per_10m: 2
+  max_abnormal_fills_per_10m: 3
+
+strategy:
+  name: maker_scalp
+  maker_scalp:
+    min_spread_bps: 3.0
+    min_book_imbalance: 0.08
+    max_realized_vol_bps: 12.0
+    min_expected_edge_bps: 4.0
+    order_ttl_ms: 1500
+    time_stop_seconds: 20
+    min_volume_1m: 10000.0
+    min_atr_bps: 12.0
+    max_atr_bps: 120.0
+    min_delta_ratio_30s: 0.05
+    trend_ema_spread_bps: 2.0
+    maker_fee_bps: 0.5
+    slippage_bps: 0.5
+    edge_multiple: 3.0
+
+funding:
+  enabled: true
+  max_abs_funding_rate_bps: 8.0
+  avoid_before_funding_seconds: 300
+  avoid_after_funding_seconds: 45
+  settlement_interval_seconds: 3600
+  min_edge_over_funding_bps: 1.0
+  allow_missing_funding_snapshot: true
+
+reconciliation:
+  enabled: true
+  interval_seconds: 5.0
+  bootstrap_on_start: true
+  balance_tolerance_usd: 1.0
+  position_size_tolerance: 1.0e-9
+  position_price_tolerance: 1.0e-6
+  order_size_tolerance: 1.0e-9
+  fills_limit: 100
+
+full_node_stream:
+  enabled: false
+  transport: grpc
+  websocket_url: ${HYDRA_DYDX_FULLNODE_WS}
+
+persistence:
+  db_url: ${HYDRA_DB_URL}
+
+alerts:
+  webhook_url: ${HYDRA_ALERT_WEBHOOK}
+  enabled: false
+
+supervisor:
+  llm_enabled: false
+  model: gpt-5.4
+
+telemetry:
+  enabled: true
+  export_dir: data/reports
+
+recording:
+  enabled: false
+  path: data/dydx-orderbook.jsonl
+
+replay:
+  enabled: false
+  path: data/dydx-orderbook.jsonl
+  speed: 1.0
+  loop: false

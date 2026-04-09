@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hydra-scalp-dydx"
+version = "0.2.0"
+description = "Event-driven microstructure trading scaffold for dYdX"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+  {name = "OpenAI"}
+]
+dependencies = [
+  "aiosqlite>=0.20.0",
+  "httpx>=0.27.0",
+  "orjson>=3.10.0",
+  "prometheus-client>=0.20.0",
+  "pydantic>=2.8.0",
+  "PyYAML>=6.0.1",
+  "sqlalchemy>=2.0.31",
+  "structlog>=24.2.0",
+  "tenacity>=8.4.2",
+  "typer>=0.12.3",
+  "uvloop>=0.19.0; platform_system != 'Windows'",
+  "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2.0",
+  "pytest-asyncio>=0.23.7",
+  "ruff>=0.5.0",
+  "mypy>=1.10.0",
+]
+dydx = [
+  "dydx-v4-client>=1.1.6,<2.0.0",
+  "v4-proto>=9.6.1",
+]
+fullnode = [
+  "grpcio>=1.66.0",
+  "protobuf>=5.27.0",
+]
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hydra_scalp*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true

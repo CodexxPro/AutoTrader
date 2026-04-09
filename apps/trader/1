@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+from pathlib import Path
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(ROOT / ".env", override=True)
+
+import asyncio
+import os
+from uuid import uuid4
+
+import typer
+
+from hydra_scalp.adapters.dydx.adapter import DydxAdapterBundle
+from hydra_scalp.adapters.dydx.client import DydxNetworkConfig
+from hydra_scalp.adapters.dydx.parsing import extract_funding_snapshot, extract_top_of_book
+from hydra_scalp.adapters.dydx.sdk import DydxCredentials
+from hydra_scalp.core.bus import EventBus
+from hydra_scalp.core.events import Event, EventType
+from hydra_scalp.core.execution import ExecutionService
+from hydra_scalp.core.funding import FundingAwareExecutionPolicy, FundingPolicyConfig
+from hydra_scalp.core.models import OrderIntent, OrderState, OrderStatus, OrderType, Position, Side
+from hydra_scalp.core.portfolio import Portfolio
+from hydra_scalp.core.reconciliation import ReconciliationConfig, ReconciliationService
+from hydra_scalp.core.recording import JsonlEventRecorder, ReplayMarketDataStream
+
+from hydra_scalp.core.risk import RiskConfig, RiskEngine, RiskViolation
+from hydra_scalp.infra.config import load_settings
+from hydra_scalp.infra.logging import configure_logging, get_logger
+from hydra_scalp.infra.persistence import build_engine
+from hydra_scalp.strategies.maker_scalp import MakerScalpConfig, MakerScalpStrategy
+
+app = typer.Typer(add_completion=False)
+
+
+@app.command()
+def main(config: str = typer.Option("configs/config.example.yaml", "--config")) -> None:
+    asyncio.run(_run(config))
+
+
+async def _run(config: str) -> None:
+    settings = load_settings(config)
+    configure_logging(os.getenv("HYDRA_LOG_LEVEL", "INFO"))
+    log = get_logger(__name__)
+
+    risk = RiskEngine(
+        RiskConfig(
+            max_leverage=settings.risk.max_leverage,
+            max_position_notional_usd=settings.risk.max_position_notional_usd,
+            max_daily_loss_pct=settings.risk.max_daily_loss_pct,
+            max_trade_risk_pct=settings.risk.max_trade_risk_pct,
+            max_open_positions=settings.risk.max_open_positions,
+            cooldown_seconds=settings.risk.cooldown_seconds,
+        )
+    )
+    risk.assert_can_trade(settings.runtime.live_mode, os.getenv("HYDRA_LIVE_ACK"))
+
+    db_url = settings.persistence.db_url or "sqlite+aiosqlite:///hydra_scalp.db"
+await build_engine(db_url)
+
+bus = EventBus()
+if settings.recording.enabled and settings.recording.path:
+    JsonlEventRecorder(settings.recording.path).attach(bus)
+    print(f"RECORDER ATTACHED -> {settings.recording.path}")
+
+network = DydxNetworkConfig(
+    indexer_rest_url=settings.exchange.indexer_rest_url,
+    indexer_ws_url=settings.exchange.indexer_ws_url,
+    node_grpc_url=settings.exchange.node_grpc_url,
+    symbol=settings.exchange.symbol,
+    use_testnet=settings.exchange.use_testnet,
+)
+
+    credentials = DydxCredentials(
+        address=settings.dydx_auth.address,
+        subaccount_number=settings.dydx_auth.subaccount_number,
+        mnemonic=settings.dydx_auth.mnemonic,
+        private_key_hex=settings.dydx_auth.private_key_hex,
+    )
+    credentials.order_mode = settings.dydx_auth.order_mode
+    credentials.short_term_good_til_blocks = settings.dydx_auth.short_term_good_til_blocks
+    credentials.stateful_good_til_seconds = settings.dydx_auth.stateful_good_til_seconds
+
+    adapter = DydxAdapterBundle(
+        network=network,
+        credentials=credentials,
+        bus=bus,
+        live_mode=settings.runtime.live_mode,
+        symbols=settings.exchange.symbols,
+        full_node_enabled=settings.full_node_stream.enabled,
+        full_node_transport=settings.full_node_stream.transport,
+        full_node_websocket_url=settings.full_node_stream.websocket_url or None,
+    )
+    execution = ExecutionService(adapter.trading)
+    portfolio = Portfolio()
+    strategy = MakerScalpStrategy(MakerScalpConfig(**settings.strategy.maker_scalp.model_dump()))
+    funding_policy = FundingAwareExecutionPolicy(FundingPolicyConfig(**settings.funding.model_dump(exclude={"enabled"})))
+    reconciliation = ReconciliationService(
+        account=adapter.account,
+        portfolio=portfolio,
+        bus=bus,
+        config=ReconciliationConfig(**settings.reconciliation.model_dump(exclude={"enabled"})),
+        symbol=settings.exchange.symbol,
+    )
+    reconciliation.attach()
+
+    async def on_funding(event: Event) -> None:
+        snap = extract_funding_snapshot(settings.exchange.symbol, event.payload)
+        if snap is None and isinstance(event.payload, dict):
+            snap = extract_funding_snapshot(settings.exchange.symbol, {"contents": event.payload})
+        if snap is None:
+            return
+        funding_policy.update(snap)
+        log.info(
+            "funding_snapshot",
+            symbol=snap.symbol,
+            next_funding_rate=snap.next_funding_rate,
+            next_funding_at=snap.next_funding_at.isoformat() if snap.next_funding_at else None,
+        )
+
+    async def on_orderbook(event: Event) -> None:
+        top = extract_top_of_book(settings.exchange.symbol, event.payload)
+        if top is None:
+            return
+
+        signal = strategy.on_orderbook(top)
+        if not signal:
+            return
+
+        side = Side.BUY if signal.action.value == "ENTER_LONG" else Side.SELL
+        price = top.bid if side == Side.BUY else top.ask
+        intent = OrderIntent(
+            symbol=top.symbol,
+            side=side,
+            order_type=OrderType.LIMIT,
+            size=0.001,
+            price=price,
+            strategy=strategy.name,
+            client_order_id=str(uuid4()),
+            post_only=True,
+        )
+        position = portfolio.positions.get(top.symbol, Position(symbol=top.symbol))
+        decision = funding_policy.evaluate_entry(
+            intent=intent,
+            expected_edge_bps=signal.expected_edge_bps,
+            position=position,
+        )
+        if not decision.allowed:
+            log.info(
+                "order_blocked_funding",
+                reason=decision.reason,
+                required_edge_bps=decision.required_edge_bps,
+                funding_cost_bps=decision.funding_cost_bps,
+            )
+            return
+
+        try:
+            risk.validate_order(
+                balance=portfolio.balance,
+                position=position,
+                intent=intent,
+                mark_price=top.mid,
+                open_positions=sum(1 for p in portfolio.positions.values() if p.is_open),
+            )
+        except RiskViolation as exc:
+            log.warning("order_blocked", reason=str(exc))
+            return
+
+        state = OrderState(
+            client_order_id=intent.client_order_id,
+            symbol=intent.symbol,
+            side=intent.side,
+            order_type=intent.order_type,
+            size=intent.size,
+            price=intent.price,
+            status=OrderStatus.NEW,
+            reduce_only=intent.reduce_only,
+            post_only=intent.post_only,
+        )
+        portfolio.apply_order_state(state)
+        await bus.publish(
+            Event(
+                event_type=EventType.ORDER_STATE,
+                payload={
+                    "client_order_id": state.client_order_id,
+                    "symbol": state.symbol,
+                    "side": state.side.value,
+                    "type": state.order_type.value,
+                    "size": state.size,
+                    "price": state.price,
+                    "status": state.status.value,
+                },
+                source="trader.local",
+            )
+        )
+
+        resp = await execution.submit(intent)
+        await bus.publish(
+            Event(
+                event_type=EventType.ORDER_ACK,
+                payload=resp | {"client_order_id": intent.client_order_id, "symbol": intent.symbol},
+                source="execution",
+            )
+        )
+        log.info("order_submitted", response=resp, signal=signal.reason)
+
+    bus.subscribe(EventType.FUNDING, on_funding)
+    bus.subscribe(EventType.ORDERBOOK, on_orderbook)
+
+    log.info(
+        "trader_started",
+        venue=settings.exchange.venue,
+        network=settings.exchange.network,
+        live_mode=settings.runtime.live_mode,
+        symbol=settings.exchange.symbol,
+        replay=settings.replay.enabled,
+        recording=settings.recording.enabled,
+        full_node_enabled=settings.full_node_stream.enabled,
+        reconciliation_enabled=settings.reconciliation.enabled,
+    )
+
+    if settings.replay.enabled and settings.replay.path:
+        await ReplayMarketDataStream(
+            bus,
+            settings.replay.path,
+            speed=settings.replay.speed,
+            loop=settings.replay.loop,
+        ).stream()
+        return
+
+    tasks = [
+        asyncio.create_task(adapter.market_data.stream()),
+        asyncio.create_task(adapter.private_stream.run()),
+    ]
+    if settings.full_node_stream.enabled:
+        tasks.append(asyncio.create_task(adapter.full_node.run()))
+    if settings.reconciliation.enabled:
+        tasks.append(asyncio.create_task(reconciliation.run()))
+    await asyncio.gather(*tasks)
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,10 @@
+version: "3.9"
+
+services:
+  hydra-trader:
+    build: .
+    env_file:
+      - .env
+    volumes:
+      - ./:/app
+    command: python -m apps.trader.main --config configs/config.example.yaml
